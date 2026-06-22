@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/http"
@@ -75,6 +76,10 @@ type AuthProviderOIDC struct {
 	// entries to keep the cache footprint constant under attack.
 	authCache *expirable.LRU[string, AuthInfo]
 
+	// httpClient is the optional TLS client-certificate-bearing HTTP client used
+	// for all outbound calls to the OIDC issuer. nil means use the default.
+	httpClient *http.Client
+
 	oidcProvider *oidc.Provider
 	oauth2Config *oauth2.Config
 }
@@ -85,9 +90,31 @@ func NewAuthProviderOIDC(
 	serverURL string,
 	cfg *types.OIDCConfig,
 ) (*AuthProviderOIDC, error) {
+	var httpClient *http.Client
+	if cfg.ClientCertPath != "" && cfg.ClientKeyPath != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.ClientCertPath, cfg.ClientKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("loading OIDC client certificate: %w", err)
+		}
+
+		tlsCfg := &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}
+		httpClient = &http.Client{
+			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		}
+	}
+
+	// Inject the custom client (if any) into the context so that
+	// oidc.NewProvider uses it for the discovery request.
+	if httpClient != nil {
+		ctx = oidc.ClientContext(ctx, httpClient)
+	}
+
 	var err error
 	// grab oidc config if it hasn't been already
-	oidcProvider, err := oidc.NewProvider(context.Background(), cfg.Issuer) //nolint:contextcheck
+	oidcProvider, err := oidc.NewProvider(ctx, cfg.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("creating OIDC provider from issuer config: %w", err)
 	}
@@ -112,9 +139,22 @@ func NewAuthProviderOIDC(
 		cfg:       cfg,
 		authCache: authCache,
 
+		httpClient:   httpClient,
 		oidcProvider: oidcProvider,
 		oauth2Config: oauth2Config,
 	}, nil
+}
+
+// clientContext returns ctx with the custom HTTP client injected when one is
+// configured, so that outbound OIDC/OAuth2 calls (token exchange, userinfo)
+// use the client certificate. When no custom client is configured the
+// original ctx is returned unchanged.
+func (a *AuthProviderOIDC) clientContext(ctx context.Context) context.Context {
+	if a.httpClient != nil {
+		return oidc.ClientContext(ctx, a.httpClient)
+	}
+
+	return ctx
 }
 
 func (a *AuthProviderOIDC) AuthURL(authID types.AuthID) string {
@@ -233,13 +273,13 @@ func (a *AuthProviderOIDC) OIDCCallbackHandler(
 		return
 	}
 
-	oauth2Token, err := a.getOauth2Token(req.Context(), code, state)
+	oauth2Token, err := a.getOauth2Token(a.clientContext(req.Context()), code, state)
 	if err != nil {
 		httpUserError(writer, err)
 		return
 	}
 
-	idToken, err := a.extractIDToken(req.Context(), oauth2Token)
+	idToken, err := a.extractIDToken(a.clientContext(req.Context()), oauth2Token)
 	if err != nil {
 		httpUserError(writer, err)
 		return
@@ -275,7 +315,7 @@ func (a *AuthProviderOIDC) OIDCCallbackHandler(
 	// https://openid.net/specs/openid-connect-core-1_0.html#UserInfo
 	var userinfo *oidc.UserInfo
 
-	userinfo, err = a.oidcProvider.UserInfo(req.Context(), oauth2.StaticTokenSource(oauth2Token))
+	userinfo, err = a.oidcProvider.UserInfo(a.clientContext(req.Context()), oauth2.StaticTokenSource(oauth2Token))
 	if err != nil {
 		util.LogErr(err, "could not get userinfo; only using claims from id token")
 	}

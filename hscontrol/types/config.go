@@ -32,13 +32,15 @@ const (
 )
 
 var (
-	errOidcMutuallyExclusive     = errors.New("oidc_client_secret and oidc_client_secret_path are mutually exclusive")
-	errServerURLSuffix           = errors.New("server_url cannot be part of base_domain in a way that could make the DERP and headscale server unreachable")
-	errServerURLSame             = errors.New("server_url cannot use the same domain as base_domain in a way that could make the DERP and headscale server unreachable")
-	errInvalidPKCEMethod         = errors.New("pkce.method must be either 'plain' or 'S256'")
-	errTrustedProxyZeroRange     = errors.New("0.0.0.0/0 and ::/0 are not allowed")
-	ErrNoPrefixConfigured        = errors.New("no IPv4 or IPv6 prefix configured, minimum one prefix is required")
-	ErrInvalidAllocationStrategy = errors.New("invalid prefix allocation strategy")
+	errOidcMutuallyExclusive         = errors.New("oidc_client_secret and oidc_client_secret_path are mutually exclusive")
+	errOIDCClientCertMissingKey      = errors.New("oidc.client_cert_path requires oidc.client_key_path to be set")
+	errOIDCClientKeyMissingCert      = errors.New("oidc.client_key_path requires oidc.client_cert_path to be set")
+	errServerURLSuffix               = errors.New("server_url cannot be part of base_domain in a way that could make the DERP and headscale server unreachable")
+	errServerURLSame                 = errors.New("server_url cannot use the same domain as base_domain in a way that could make the DERP and headscale server unreachable")
+	errInvalidPKCEMethod             = errors.New("pkce.method must be either 'plain' or 'S256'")
+	errTrustedProxyZeroRange         = errors.New("0.0.0.0/0 and ::/0 are not allowed")
+	ErrNoPrefixConfigured            = errors.New("no IPv4 or IPv6 prefix configured, minimum one prefix is required")
+	ErrInvalidAllocationStrategy     = errors.New("invalid prefix allocation strategy")
 )
 
 type IPAllocationStrategy string
@@ -228,14 +230,19 @@ type OIDCConfig struct {
 	Issuer                     string
 	ClientID                   string
 	ClientSecret               string `json:"-"` // never serialise the OIDC client secret
-	Scope                      []string
-	ExtraParams                map[string]string
-	AllowedDomains             []string
-	AllowedUsers               []string
-	AllowedGroups              []string
-	EmailVerifiedRequired      bool
-	UseExpiryFromToken         bool
-	PKCE                       PKCEConfig
+	// ClientCertPath and ClientKeyPath are optional paths to a TLS client
+	// certificate and its private key used when headscale talks to the OIDC
+	// issuer (discovery, token exchange, userinfo). Both must be set together.
+	ClientCertPath string
+	ClientKeyPath  string
+	Scope          []string
+	ExtraParams    map[string]string
+	AllowedDomains []string
+	AllowedUsers   []string
+	AllowedGroups  []string
+	EmailVerifiedRequired bool
+	UseExpiryFromToken    bool
+	PKCE                  PKCEConfig
 }
 
 type DERPConfig struct {
@@ -1167,6 +1174,15 @@ func LoadServerConfig() (*Config, error) {
 		oidcClientSecret = strings.TrimSpace(string(secretBytes))
 	}
 
+	oidcClientCertPath := viper.GetString("oidc.client_cert_path")
+	oidcClientKeyPath := viper.GetString("oidc.client_key_path")
+	if oidcClientCertPath != "" && oidcClientKeyPath == "" {
+		return nil, errOIDCClientCertMissingKey
+	}
+	if oidcClientKeyPath != "" && oidcClientCertPath == "" {
+		return nil, errOIDCClientKeyMissingCert
+	}
+
 	serverURL := viper.GetString("server_url")
 
 	// BaseDomain cannot be the same as the server URL.
@@ -1238,6 +1254,8 @@ func LoadServerConfig() (*Config, error) {
 			Issuer:                viper.GetString("oidc.issuer"),
 			ClientID:              viper.GetString("oidc.client_id"),
 			ClientSecret:          oidcClientSecret,
+			ClientCertPath:        viper.GetString("oidc.client_cert_path"),
+			ClientKeyPath:         viper.GetString("oidc.client_key_path"),
 			Scope:                 viper.GetStringSlice("oidc.scope"),
 			ExtraParams:           viper.GetStringMapString("oidc.extra_params"),
 			AllowedDomains:        viper.GetStringSlice("oidc.allowed_domains"),
